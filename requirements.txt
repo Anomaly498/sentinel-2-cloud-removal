@@ -10,5 +10,8 @@ tqdm>=4.66
 torch>=2.2
 h5py>=3.8
 
+# Minimal interactive application shell
+streamlit>=1.40
+
 # Test runner for future project tests
 pytest>=8.0

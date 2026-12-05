@@ -41,6 +41,7 @@ python -m pip install -r requirements.txt
 | `matplotlib` | Plotting bands, image chips, and evaluation results. |
 | `tqdm` | Clear progress bars for longer data-processing and inference jobs. |
 | `torch` | Runtime foundation for integrating a separately trained PyTorch model later. |
+| `streamlit` | Running the minimal interactive application shell in `app.py`. |
 | `pytest` | Running automated checks as project code is added. |
 
 PyTorch installation can depend on your operating system and whether you have a supported NVIDIA GPU. If pip does not select the right build for your hardware, follow the official PyTorch install selector and choose the matching CPU or CUDA command. Rasterio may also require a compatible prebuilt wheel on some platforms; start with the command above and consult its installation guide if installation fails.
@@ -152,3 +153,22 @@ write_reconstructed_geotiff(source_units, mosaic.metadata, "outputs/reconstructi
 
 Run the reconstruction and output writer tests with
 `python -m pytest tests/test_output_reconstruction.py -q`.
+
+## Minimal application shell
+
+Install the requirements and launch the foundation UI with:
+
+```powershell
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+```
+
+The current geospatial application workflow requires 13 separate, ordered
+single-band GeoTIFFs, a reference raster with authoritative CRS/transform, and
+a trustworthy cloud-mask raster. The app backend in `src/app_services/`
+delegates preprocessing, model inference, patch reconstruction, GeoTIFF
+writing, and metrics to existing project modules. A direct multiband upload
+adapter and mask-free preprocessing are not available yet. Global image
+metrics can be calculated without a mask; cloudy-versus-clear metrics cannot.
+The app page is a functional placeholder while the final visual design is
+being prepared separately.
