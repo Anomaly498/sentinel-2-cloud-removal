@@ -1,7 +1,7 @@
 import { ServiceError, throwIfAborted } from './errors.js';
 
 // Explicitly configured API prefix. No credential is embedded in the public bundle.
-export function createHttpClient({ baseUrl, fetchImpl = globalThis.fetch, timeoutMs = 120000, credentials = 'omit', getToken = () => '' }) {
+export function createHttpClient({ baseUrl, fetchImpl = globalThis.fetch, timeoutMs = 300000, credentials = 'omit', getToken = () => '' }) {
   const base = new URL(baseUrl, globalThis.location?.origin || 'http://localhost');
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) throw new Error('Use an HTTP(S) API base URL without credentials, query or fragment.');
   base.pathname = base.pathname.replace(/\/$/, '') + '/';

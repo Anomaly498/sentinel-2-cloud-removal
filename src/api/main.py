@@ -54,7 +54,10 @@ PATCH_SIZE = int(os.environ.get("DSEN2_PATCH_SIZE", "128"))
 MAX_WIDTH = min(512, int(os.environ.get("DSEN2_MAX_WIDTH", "512")))
 MAX_HEIGHT = min(512, int(os.environ.get("DSEN2_MAX_HEIGHT", "512")))
 MAX_PIXELS = min(262144, int(os.environ.get("DSEN2_MAX_PIXELS", "262144")))
-MAX_FILE_BYTES = min(2 * 1024 * 1024, int(os.environ.get("DSEN2_MAX_UPLOAD_BYTES", str(2 * 1024 * 1024))))
+MAX_FILE_BYTES = min(
+    20 * 1024 * 1024,
+    int(os.environ.get("DSEN2_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+)
 MAX_TOTAL_BYTES = min(32 * 1024 * 1024, int(os.environ.get("DSEN2_MAX_TOTAL_UPLOAD_BYTES", str(32 * 1024 * 1024))))
 DATA_TTL_SECONDS = int(os.environ.get("DSEN2_DATA_TTL_SECONDS", str(6 * 60 * 60)))
 DEMO_TOKEN = os.environ.get("DEMO_TOKEN", "").strip()
