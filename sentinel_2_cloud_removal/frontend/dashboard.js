@@ -24869,7 +24869,7 @@ function eM(n, i) {
     i == null || i.addEventListener("abort", g, { once: !0 });
   });
 }
-function nM({ baseUrl: n, fetchImpl: i = globalThis.fetch, timeoutMs: a = 12e4, credentials: o = "omit", getToken: u = () => "" }) {
+function nM({ baseUrl: n, fetchImpl: i = globalThis.fetch, timeoutMs: a = 3e5, credentials: o = "omit", getToken: u = () => "" }) {
   var m;
   const f = new URL(n, ((m = globalThis.location) == null ? void 0 : m.origin) || "http://localhost");
   if (!["http:", "https:"].includes(f.protocol) || f.username || f.password || f.search || f.hash) throw new Error("Use an HTTP(S) API base URL without credentials, query or fragment.");
@@ -24924,7 +24924,7 @@ function ay(n, i, a) {
 function aM(n) {
   return !n || !Number.isFinite(n.completed) || !Number.isFinite(n.total) || n.total <= 0 || n.completed < 0 || n.completed > n.total || typeof n.unit != "string" || !n.unit.trim() ? null : { completed: n.completed, total: n.total, unit: n.unit };
 }
-function sM({ baseUrl: n, fetchImpl: i, pollIntervalMs: a = 1500, jobTimeoutMs: o = 18e5, requestTimeoutMs: u = 12e4, credentials: f = "omit", getToken: g, wait: m = eM }) {
+function sM({ baseUrl: n, fetchImpl: i, pollIntervalMs: a = 1500, jobTimeoutMs: o = 18e5, requestTimeoutMs: u = 3e5, credentials: f = "omit", getToken: g, wait: m = eM }) {
   const y = nM({ baseUrl: n, fetchImpl: i, timeoutMs: u, credentials: f, getToken: g });
   async function I(C, v, Q, S, b, T, k) {
     var G, O, U;
