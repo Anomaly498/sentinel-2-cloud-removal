@@ -114,3 +114,5 @@
 @media (max-width: 900px) and (min-width: 601px) { .map-error { height: 400px; } }
 .is-expanded .map-error { height: calc(100dvh - 280px); min-height: 380px; }
 @media (max-width: 600px) { .is-expanded .map-error { height: calc(100dvh - 225px); min-height: 350px; } }
+
+.demo-token-entry{display:flex;flex-direction:column;gap:8px;margin:0 0 20px;padding:14px;border:1px solid #3c502c;border-radius:7px;background:#0b1308}.demo-token-entry label{color:#c4d3b3;font-size:14px}.demo-token-entry input{width:100%;min-height:42px;padding:10px 12px;border:1px solid #435526;border-radius:6px;background:#090e0a;color:#eff1e9;font:inherit}.demo-token-entry small{color:#93a187;line-height:1.5}.demo-token-entry .file-error{margin:2px 0 0}

@@ -21,7 +21,7 @@ const json = (value, status = 200) => new Response(JSON.stringify(value), { stat
 function job(stage, change = {}) {
   return { ...identity, jobId: `${stage}-job`, stage, status: 'succeeded', result: stage === 'validation' ? { valid: true } : stage === 'preprocessing' ? { preprocessingId: 'preprocessed-id', bandOrder: canonical } : { runId, artifact: artifact() }, ...change };
 }
-function fixture({ replies = {}, dataFile = file(), wait = async () => {} } = {}) {
+function fixture({ replies = {}, dataFile = file(), wait = async () => {}, getToken = () => '' } = {}) {
   const calls = [], events = [];
   const fetchImpl = async (url, options) => {
     const path = new URL(url).pathname.replace('/api/', ''); calls.push({ path, ...options });
@@ -34,7 +34,7 @@ function fixture({ replies = {}, dataFile = file(), wait = async () => {} } = {}
     if (path === 'v1/artifacts/artifact/download') return new Response(dataFile);
     throw new Error(`Unexpected test request ${path}`);
   };
-  const service = createPythonBackend({ baseUrl: 'https://python.test/api/', fetchImpl, wait });
+  const service = createPythonBackend({ baseUrl: 'https://python.test/api/', fetchImpl, wait, getToken });
   return { service, calls, events, run: (change = {}) => service.reconstruct({ checkpoint: CHECKPOINT, sceneId: clientSceneId, files: files(), onStage: event => events.push(event), ...change }) };
 }
 
@@ -50,6 +50,20 @@ test('HTTP adapter sends all 13 original files, excluding reference and mask; ro
   assert.ok(f.calls.slice(0, 4).every(x => x.headers['Idempotency-Key']));
   assert.equal(result.status, 'succeeded'); assert.equal(result.sceneId, clientSceneId); assert.equal(result.backendSceneId, sceneId); assert.equal(result.runId, runId); assert.equal(result.file.size, file().size);
   assert.ok(f.events.every(e => e.progress === null));
+});
+test('demo bearer token is attached to every API request without changing multipart uploads', async () => {
+  const f = fixture({ getToken: () => 'session-demo-token' });
+  await f.run();
+  assert.equal(f.calls.length, 5);
+  assert.ok(f.calls.every(call => call.headers.Authorization === 'Bearer session-demo-token'));
+  assert.equal(f.calls[0].headers['Content-Type'], undefined);
+});
+test('HTTP 401 produces an explicit demo-token authentication error', async () => {
+  const f = fixture({ replies: {
+    'v1/scenes': () => json({ error: { code: 'AUTH_REQUIRED', message: 'A valid demo token is required.' } }, 401),
+  } });
+  await assert.rejects(f.run(), error => error.code === 'AUTH_REQUIRED'
+    && error.httpStatus === 401 && /valid demo token/i.test(error.message));
 });
 test('real queued/running job responses are polled; counters are rendered only if reported', async () => {
   let count = 0;

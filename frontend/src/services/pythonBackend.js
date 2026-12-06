@@ -14,8 +14,8 @@ export function reportedProgress(value) {
   return { completed: value.completed, total: value.total, unit: value.unit };
 }
 // Optional integration facade around the EXISTING Python implementation, not a new model.
-export function createPythonBackend({ baseUrl, fetchImpl, pollIntervalMs = 1500, jobTimeoutMs = 1800000, requestTimeoutMs = 120000, credentials = 'omit', wait = abortableDelay }) {
-  const request = createHttpClient({ baseUrl, fetchImpl, timeoutMs: requestTimeoutMs, credentials });
+export function createPythonBackend({ baseUrl, fetchImpl, pollIntervalMs = 1500, jobTimeoutMs = 1800000, requestTimeoutMs = 120000, credentials = 'omit', getToken, wait = abortableDelay }) {
+  const request = createHttpClient({ baseUrl, fetchImpl, timeoutMs: requestTimeoutMs, credentials, getToken });
   async function job(path, body, stage, context, signal, emit, key) {
     let data = await request(path, { method: 'POST', body, stage, signal, idempotencyKey: key });
     const started = Date.now(); let jobId;

@@ -10,12 +10,14 @@ algorithms remain in their existing project modules.
 from __future__ import annotations
 
 import json
+import hmac
 import os
 import shutil
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 from typing import Any, Callable
 
 import numpy as np
@@ -49,9 +51,13 @@ CHECKPOINT = "model_noSARcarl.hdf5"
 DATA_ROOT = Path(os.environ.get("DSEN2_API_DATA_DIR", "outputs/api_data")).resolve()
 CHECKPOINT_PATH = Path(os.environ.get("DSEN2_CHECKPOINT", str(DEFAULT_DSEN2_CR_CHECKPOINT)))
 PATCH_SIZE = int(os.environ.get("DSEN2_PATCH_SIZE", "128"))
-MAX_FILE_BYTES = int(os.environ.get("DSEN2_MAX_UPLOAD_BYTES", str(150 * 1024 * 1024)))
-MAX_TOTAL_BYTES = int(os.environ.get("DSEN2_MAX_TOTAL_UPLOAD_BYTES", str(800 * 1024 * 1024)))
-MAX_PIXELS = int(os.environ.get("DSEN2_MAX_PIXELS", "4000000"))
+MAX_WIDTH = min(512, int(os.environ.get("DSEN2_MAX_WIDTH", "512")))
+MAX_HEIGHT = min(512, int(os.environ.get("DSEN2_MAX_HEIGHT", "512")))
+MAX_PIXELS = min(262144, int(os.environ.get("DSEN2_MAX_PIXELS", "262144")))
+MAX_FILE_BYTES = min(2 * 1024 * 1024, int(os.environ.get("DSEN2_MAX_UPLOAD_BYTES", str(2 * 1024 * 1024))))
+MAX_TOTAL_BYTES = min(32 * 1024 * 1024, int(os.environ.get("DSEN2_MAX_TOTAL_UPLOAD_BYTES", str(32 * 1024 * 1024))))
+DATA_TTL_SECONDS = int(os.environ.get("DSEN2_DATA_TTL_SECONDS", str(6 * 60 * 60)))
+DEMO_TOKEN = os.environ.get("DEMO_TOKEN", "").strip()
 FRONTEND_ORIGINS = [
     origin.strip()
     for origin in os.environ.get(
@@ -62,15 +68,15 @@ FRONTEND_ORIGINS = [
 ]
 
 app = FastAPI(title="Sentinel-2 Cloud Reconstruction API", version="1.0.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=FRONTEND_ORIGINS,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Idempotency-Key"],
-)
 
 _lock = Lock()
+_reconstruction_lock = Lock()
+_cleanup_lock = Lock()
+_cleanup_stop = Event()
+_cleanup_thread: Thread | None = None
+_job_created_at: dict[str, float] = {}
+_idempotency_created_at: dict[str, float] = {}
+_last_cleanup_monotonic = 0.0
 _scenes: dict[str, dict[str, Any]] = {}
 _preprocessed: dict[str, Any] = {}
 _runs: dict[str, dict[str, Any]] = {}
@@ -80,6 +86,31 @@ _loaded_model: Any = None
 _loaded_checkpoint: str | None = None
 
 
+def _cleanup_loop() -> None:
+    """Run TTL cleanup periodically even when the API receives no requests."""
+    while not _cleanup_stop.wait(60):
+        cleanup_expired_data(force=True)
+
+
+@app.on_event("startup")
+def start_ttl_cleanup() -> None:
+    """Sweep stale files at startup and start the single-process cleanup loop."""
+    global _cleanup_thread
+    _cleanup_stop.clear()
+    cleanup_expired_data(force=True)
+    if _cleanup_thread is None or not _cleanup_thread.is_alive():
+        _cleanup_thread = Thread(target=_cleanup_loop, name="api-data-ttl-cleanup", daemon=True)
+        _cleanup_thread.start()
+
+
+@app.on_event("shutdown")
+def stop_ttl_cleanup() -> None:
+    """Stop the TTL cleanup loop during orderly application shutdown."""
+    _cleanup_stop.set()
+    if _cleanup_thread is not None:
+        _cleanup_thread.join(timeout=2)
+
+
 class ApiFailure(Exception):
     """An input or processing failure safe to return as a structured response."""
 
@@ -87,6 +118,135 @@ class ApiFailure(Exception):
         self.code = code
         self.message = message
         self.status_code = status_code
+
+
+@app.middleware("http")
+async def authenticate_and_cleanup(request: Request, call_next: Callable[..., Any]):
+    """Authenticate protected API routes and periodically expire demo data."""
+    path = request.url.path
+    if DEMO_TOKEN and path.startswith("/v1/") and path != "/v1/status" and request.method != "OPTIONS":
+        expected = f"Bearer {DEMO_TOKEN}"
+        supplied = request.headers.get("Authorization", "")
+        if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+            return JSONResponse(
+                status_code=401,
+                content={"error": {"code": "AUTH_REQUIRED", "message": "A valid demo token is required."}},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    if path.startswith("/v1/") or path == "/health":
+        cleanup_expired_data()
+    return await call_next(request)
+
+
+# Register CORS after the auth middleware so browser clients receive CORS
+# headers on 401/429 responses as well as successful responses.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=FRONTEND_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Idempotency-Key", "Authorization"],
+)
+
+
+def _remove_data_path(path: Path) -> bool:
+    """Remove a path only when its resolved location is below DATA_ROOT."""
+    root = DATA_ROOT.resolve()
+    candidate = path.resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return False
+    if candidate == root or not candidate.exists():
+        return False
+    try:
+        if candidate.is_dir():
+            shutil.rmtree(candidate)
+        else:
+            candidate.unlink()
+    except OSError:
+        # A file may be in use by a response or temporarily inaccessible;
+        # leave it for the next TTL sweep instead of killing the sweeper.
+        return False
+    return True
+
+
+def cleanup_expired_data(*, now: float | None = None, force: bool = False) -> None:
+    """Expire old scenes, outputs and registry state without touching active jobs.
+
+    Deletion is confined to resolved paths below ``DATA_ROOT``. The periodic
+    middleware call is throttled; tests and administrative maintenance can
+    request an immediate pass with ``force=True``.
+    """
+    global _last_cleanup_monotonic
+    current = time.time() if now is None else float(now)
+    monotonic_now = time.monotonic()
+    with _cleanup_lock:
+        if not force and monotonic_now - _last_cleanup_monotonic < 60:
+            return
+        _last_cleanup_monotonic = monotonic_now
+        cutoff = current - DATA_TTL_SECONDS
+        with _lock:
+            active_scene_ids = {
+                str(job.get("sceneId")) for job in _jobs.values()
+                if job.get("status") in {"pending", "running"}
+            }
+            expired_scene_ids = [
+                scene_id for scene_id, scene in _scenes.items()
+                if float(scene.get("lastActivity", scene.get("createdAt", current))) < cutoff
+                and scene_id not in active_scene_ids
+            ]
+            expired_run_ids = [
+                run_id for run_id, run in _runs.items()
+                if (float(run.get("lastActivity", run.get("createdAt", current))) < cutoff
+                    or run.get("sceneId") in expired_scene_ids)
+                and run.get("sceneId") not in active_scene_ids
+            ]
+            for scene_id in expired_scene_ids:
+                scene = _scenes.pop(scene_id)
+                preprocessing_id = scene.get("preprocessingId")
+                if preprocessing_id:
+                    _preprocessed.pop(preprocessing_id, None)
+                _remove_data_path(Path(scene["directory"]))
+            for run_id in expired_run_ids:
+                run = _runs.pop(run_id)
+                _remove_data_path(Path(run["path"]).parent)
+            for job_id, job in list(_jobs.items()):
+                if (job.get("status") not in {"pending", "running"}
+                        and _job_created_at.get(job_id, current) < cutoff):
+                    _jobs.pop(job_id, None)
+                    _job_created_at.pop(job_id, None)
+            for key, cached in list(_idempotency.items()):
+                scene_id = cached.get("sceneId")
+                job_id = cached.get("jobId")
+                stale_scene = bool(scene_id and scene_id not in _scenes)
+                stale_job = bool(job_id and job_id not in _jobs)
+                if (stale_scene or stale_job
+                        or _idempotency_created_at.get(key, current) < cutoff):
+                    _idempotency.pop(key, None)
+                    _idempotency_created_at.pop(key, None)
+
+            # Remove old crash leftovers and old evaluation directories that
+            # have no live registry entry. Fresh uploads cannot match the TTL.
+            live_scene_dirs = {Path(item["directory"]).resolve() for item in _scenes.values()}
+            live_run_dirs = {Path(item["path"]).parent.resolve() for item in _runs.values()}
+            for folder, live_paths in ((DATA_ROOT / "scenes", live_scene_dirs),
+                                       (DATA_ROOT / "runs", live_run_dirs),
+                                       (DATA_ROOT / "evaluations", set())):
+                if not folder.is_dir():
+                    continue
+                try:
+                    children = list(folder.iterdir())
+                except OSError:
+                    continue
+                for child in children:
+                    if child.resolve() in live_paths:
+                        continue
+                    try:
+                        if child.stat().st_mtime < cutoff:
+                            _remove_data_path(child)
+                    except FileNotFoundError:
+                        continue
 
 
 @app.exception_handler(ApiFailure)
@@ -115,7 +275,17 @@ def _scene(scene_id: str, client_scene_id: str) -> dict[str, Any]:
     value = _scenes.get(scene_id)
     if value is None or value["clientSceneId"] != client_scene_id:
         raise ApiFailure("SCENE_NOT_FOUND", "Scene was not found or does not match the active client scene.", 404)
+    value["lastActivity"] = time.time()
     return value
+
+
+def _touch_run(run: dict[str, Any]) -> None:
+    """Refresh the artifact and its source upload as one retained sample."""
+    touched = time.time()
+    run["lastActivity"] = touched
+    scene = _scenes.get(run.get("sceneId"))
+    if scene is not None:
+        scene["lastActivity"] = touched
 
 
 def _config(paths: tuple[Path, ...]) -> PreprocessingConfig:
@@ -202,8 +372,10 @@ def _submit_job(
     }
     with _lock:
         _jobs[job_id] = envelope
+        _job_created_at[job_id] = time.time()
         if idempotency_key:
             _idempotency[idempotency_key] = dict(envelope)
+            _idempotency_created_at[idempotency_key] = time.time()
     background.add_task(_run_background_job, job_id, operation)
     return JSONResponse(status_code=202, content=envelope)
 
@@ -220,6 +392,7 @@ def health() -> dict[str, Any]:
         "inputChannels": 13,
         "bandOrder": list(DSEN2_CR_BAND_ORDER),
         "patchSize": PATCH_SIZE,
+        "demoTokenRequired": bool(DEMO_TOKEN),
     }
 
 
@@ -283,6 +456,19 @@ async def upload_scene(request: Request) -> dict[str, Any]:
                     output.write(chunk)
             if size == 0:
                 raise ApiFailure("EMPTY_FILE", f"band_{band} is empty.")
+            try:
+                raster_info = inspect_raster_metadata(destination)
+            except Exception as exc:
+                raise ApiFailure("INVALID_RASTER", f"band_{band} is not a readable raster: {exc}") from exc
+            if (raster_info.width > MAX_WIDTH or raster_info.height > MAX_HEIGHT
+                    or raster_info.width * raster_info.height > MAX_PIXELS):
+                raise ApiFailure(
+                    "RASTER_TOO_LARGE",
+                    f"Each uploaded band must be at most {MAX_WIDTH}x{MAX_HEIGHT} and {MAX_PIXELS:,} pixels.",
+                    413,
+                )
+            if raster_info.band_count != 1:
+                raise ApiFailure("INVALID_RASTER", f"band_{band} must be single-band.")
             paths.append(destination)
         _scenes[scene_id] = {
             "clientSceneId": client_id,
@@ -291,6 +477,8 @@ async def upload_scene(request: Request) -> dict[str, Any]:
             "paths": tuple(paths),
             "directory": directory,
             "preprocessingId": None,
+            "createdAt": time.time(),
+            "lastActivity": time.time(),
         }
     except Exception:
         shutil.rmtree(directory, ignore_errors=True)
@@ -302,6 +490,7 @@ async def upload_scene(request: Request) -> dict[str, Any]:
     }
     if idempotency_key:
         _idempotency[idempotency_key] = dict(receipt)
+        _idempotency_created_at[idempotency_key] = time.time()
     return receipt
 
 
@@ -321,10 +510,14 @@ def validate_scene(
     def operation() -> dict[str, Any]:
         config = _config(scene["paths"])
         inspected = validate_preprocessing_inputs(config)
-        if any(info.width * info.height > MAX_PIXELS for info in inspected[:13]):
+        if any(
+            info.width > MAX_WIDTH or info.height > MAX_HEIGHT
+            or info.width * info.height > MAX_PIXELS
+            for info in inspected[:13]
+        ):
             raise ApiFailure(
                 "RASTER_TOO_LARGE",
-                f"Raster exceeds the configured {MAX_PIXELS:,}-pixel limit; prepare a smaller aligned tile.",
+                f"Raster exceeds the configured {MAX_WIDTH}x{MAX_HEIGHT} dimensions or {MAX_PIXELS:,}-pixel limit; prepare a smaller tile.",
                 413,
             )
         for index, path in enumerate(scene["paths"]):
@@ -355,6 +548,7 @@ def preprocess_scene(
         preprocessing_id = uuid.uuid4().hex
         _preprocessed[preprocessing_id] = sample
         scene["preprocessingId"] = preprocessing_id
+        scene["lastActivity"] = time.time()
         return {"preprocessingId": preprocessing_id, "bandOrder": list(DSEN2_CR_BAND_ORDER)}
 
     return _submit_job(background, stage="preprocessing", identity=identity, operation=operation,
@@ -378,34 +572,57 @@ def reconstruct(
         raise ApiFailure("PREPROCESSING_NOT_FOUND", "A valid preprocessing receipt for this scene is required.")
     identity = _identity(checkpoint, client_id, scene_id)
 
-    def operation() -> dict[str, Any]:
-        reconstructed = run_preprocessed_inference(sample, model=_active_model(), batch_size=1)
-        run_id = uuid.uuid4().hex
-        run_dir = DATA_ROOT / "runs" / run_id
-        run_dir.mkdir(parents=True, exist_ok=False)
-        output_path = run_dir / "reconstruction.tif"
-        clipping = os.environ.get("DSEN2_OUTPUT_CLIPPING", "none")
-        exported = export_reconstruction(reconstructed, output_path, clipping=clipping, dtype="float32")
-        with rasterio.open(exported.path) as dataset:
-            artifact_id = uuid.uuid4().hex
-            artifact = {
-                "id": artifact_id,
-                "runId": run_id,
-                "filename": output_path.name,
-                "downloadPath": f"v1/artifacts/{artifact_id}/download",
-                "width": dataset.width,
-                "height": dataset.height,
-                "bands": dataset.count,
-                "crs": dataset.crs.to_string() if dataset.crs else None,
-                "bandOrder": list(DSEN2_CR_BAND_ORDER),
-            }
-        _runs[run_id] = {"sceneId": scene_id, "clientSceneId": client_id,
-                         "path": output_path, "artifact": artifact,
-                         "sample": sample, "reconstructed": reconstructed}
-        return {"runId": run_id, "artifact": artifact}
+    idempotency_key = request.headers.get("Idempotency-Key")
+    reservation_held = False
+    if not (idempotency_key and idempotency_key in _idempotency):
+        if not _reconstruction_lock.acquire(blocking=False):
+            raise ApiFailure("RECONSTRUCTION_BUSY", "Another reconstruction is running. Please retry shortly.", 429)
+        reservation_held = True
 
-    return _submit_job(background, stage="inference", identity=identity, operation=operation,
-                       idempotency_key=request.headers.get("Idempotency-Key"))
+    def release_reservation() -> None:
+        nonlocal reservation_held
+        if reservation_held:
+            reservation_held = False
+            _reconstruction_lock.release()
+
+    def operation() -> dict[str, Any]:
+        try:
+            reconstructed = run_preprocessed_inference(sample, model=_active_model(), batch_size=1)
+            run_id = uuid.uuid4().hex
+            run_dir = DATA_ROOT / "runs" / run_id
+            run_dir.mkdir(parents=True, exist_ok=False)
+            output_path = run_dir / "reconstruction.tif"
+            clipping = os.environ.get("DSEN2_OUTPUT_CLIPPING", "none")
+            exported = export_reconstruction(reconstructed, output_path, clipping=clipping, dtype="float32")
+            with rasterio.open(exported.path) as dataset:
+                artifact_id = uuid.uuid4().hex
+                artifact = {
+                    "id": artifact_id,
+                    "runId": run_id,
+                    "filename": output_path.name,
+                    "downloadPath": f"v1/artifacts/{artifact_id}/download",
+                    "width": dataset.width,
+                    "height": dataset.height,
+                    "bands": dataset.count,
+                    "crs": dataset.crs.to_string() if dataset.crs else None,
+                    "bandOrder": list(DSEN2_CR_BAND_ORDER),
+                }
+            _runs[run_id] = {"sceneId": scene_id, "clientSceneId": client_id,
+                             "path": output_path, "artifact": artifact,
+                             "sample": sample, "reconstructed": reconstructed,
+                             "createdAt": time.time(), "lastActivity": time.time()}
+            scene["lastActivity"] = time.time()
+            return {"runId": run_id, "artifact": artifact}
+        finally:
+            release_reservation()
+
+    try:
+        response = _submit_job(background, stage="inference", identity=identity, operation=operation,
+                               idempotency_key=idempotency_key)
+    except Exception:
+        release_reservation()
+        raise
+    return response
 
 
 @app.get("/v1/jobs/{job_id}")
@@ -421,9 +638,11 @@ def download_artifact(artifact_id: str) -> FileResponse:
     """Stream the real reconstruction GeoTIFF associated with an artifact ID."""
     for run in _runs.values():
         if run["artifact"]["id"] == artifact_id and Path(run["path"]).is_file():
+            _touch_run(run)
             return FileResponse(run["path"], media_type="image/tiff", filename=run["artifact"]["filename"])
         export_path = run.get("export_artifacts", {}).get(artifact_id)
         if export_path and Path(export_path).is_file():
+            _touch_run(run)
             return FileResponse(export_path, media_type="image/tiff", filename=Path(export_path).name)
     raise ApiFailure("ARTIFACT_NOT_FOUND", "Artifact was not found or expired.", 404)
 
@@ -463,6 +682,7 @@ def export_again(
         _runs[run_id]["export_path"] = output_path
         _runs[run_id]["export_artifacts"] = _runs[run_id].get("export_artifacts", {})
         _runs[run_id]["export_artifacts"][export_id] = output_path
+        _touch_run(_runs[run_id])
         return {"artifact": artifact}
 
     return _submit_job(background, stage="export", identity=identity, operation=operation,
@@ -482,6 +702,7 @@ async def evaluate_run(run_id: str, request: Request) -> dict[str, Any]:
     run = _runs.get(run_id)
     if run is None:
         raise ApiFailure("RUN_NOT_FOUND", "Completed reconstruction run was not found.", 404)
+    _touch_run(run)
     form = await request.form()
     reference = form.get("reference")
     mask_upload = form.get("mask")
@@ -753,9 +974,11 @@ def artifact_metadata(artifact_id: str) -> dict[str, Any]:
     for run in _runs.values():
         artifact = run["artifact"]
         if artifact["id"] == artifact_id:
+            _touch_run(run)
             return artifact
         exports = run.get("export_artifacts", {})
         if artifact_id in exports:
+            _touch_run(run)
             path = exports[artifact_id]
             with rasterio.open(path) as dataset:
                 return {"id": artifact_id, "runId": run["artifact"]["runId"],

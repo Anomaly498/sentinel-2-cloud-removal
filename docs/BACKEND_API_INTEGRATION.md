@@ -54,15 +54,18 @@ Restart the frontend after setting the variable. The default checkpoint is `chec
 - `DSEN2_PATCH_SIZE`: square patch and stride, default `128`.
 - `DSEN2_OUTPUT_CLIPPING`: `none` (default), `clip`, or `raise`.
 - `DSEN2_API_DATA_DIR`: unique upload/run storage root, default `outputs/api_data` (ignored by Git).
-- `DSEN2_MAX_UPLOAD_BYTES`, `DSEN2_MAX_TOTAL_UPLOAD_BYTES`, `DSEN2_MAX_PIXELS`: file, request, and raster-size limits.
-- `DSEN2_FRONTEND_ORIGIN`: exact CORS origin, default `http://localhost:3000` (the Vite dev port configured in `frontend/package.json`).
+- `DEMO_TOKEN`: optional shared demo token. When set, all `/v1/*` endpoints except `/v1/status` require `Authorization: Bearer ...`; `/health` and `/v1/status` remain public. The React component asks for the token and keeps it in page memory only.
+- `DSEN2_MAX_WIDTH`, `DSEN2_MAX_HEIGHT`, `DSEN2_MAX_PIXELS`: default/capped at 512, 512, and 262,144 respectively; environment values can make these limits stricter.
+- `DSEN2_MAX_UPLOAD_BYTES`, `DSEN2_MAX_TOTAL_UPLOAD_BYTES`: default/capped at 2 MiB per TIFF and 32 MiB for all 13 bands.
+- `DSEN2_DATA_TTL_SECONDS`: upload, job and artifact retention, default six hours. Startup and a periodic single-process sweeper remove expired data beneath `DSEN2_API_DATA_DIR`; active jobs are retained.
+- `DSEN2_FRONTEND_ORIGIN`: exact CORS origin(s), comma separated. For a deployed dashboard, set the exact Streamlit origin. Wildcard origins and credentialed CORS are not enabled.
 
-Run locally bound to loopback until authentication, rate limits, retention, reverse-proxy body limits, HTTPS, and deployment-specific CORS have been configured. Do not expose this unauthenticated development facade publicly.
+For a temporary restricted evaluation demo, set a long random `DEMO_TOKEN`, configure exact CORS origins and limits, run one Uvicorn worker on loopback, and expose it only through the temporary tunnel. The shared browser token is visible to each demo user and is not per-user identity or a substitute for rate limiting. The API still has no rate limiting; request body limits should also be enforced at the tunnel/edge.
 
 ## Operational limitations
 
 - Scene/job/run registries are in memory. Restarting the process loses IDs, and deployment must use one worker. This is a local integration foundation, not a durable queue or multi-worker production service.
-- Uploads and outputs use unique paths; output is not written over the original samples or baseline predictions. There is no automatic retention/expiry policy yet.
+- Uploads and outputs use unique paths; output is not written over the original samples or baseline predictions. TTL cleanup is process-local and removes inactive data periodically; abrupt power loss can delay cleanup until restart, and it does not provide durable job recovery.
 - The configured default patch size is an operational setting, not a claim about every source dataset's acquisition or training patch size. It can be changed by environment variable.
 - The API only handles separate single-band GeoTIFF inputs. Multiband upload adapters and JP2 decoding are not implemented.
 - A successful geometry check cannot prove channel identity when source files lack trustworthy band labels. It also cannot recover missing acquisition dates or validate that a clear reference is simultaneous truth.

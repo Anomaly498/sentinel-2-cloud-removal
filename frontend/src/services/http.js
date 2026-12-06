@@ -1,7 +1,7 @@
 import { ServiceError, throwIfAborted } from './errors.js';
 
 // Explicitly configured API prefix. No credential is embedded in the public bundle.
-export function createHttpClient({ baseUrl, fetchImpl = globalThis.fetch, timeoutMs = 120000, credentials = 'omit' }) {
+export function createHttpClient({ baseUrl, fetchImpl = globalThis.fetch, timeoutMs = 120000, credentials = 'omit', getToken = () => '' }) {
   const base = new URL(baseUrl, globalThis.location?.origin || 'http://localhost');
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) throw new Error('Use an HTTP(S) API base URL without credentials, query or fragment.');
   base.pathname = base.pathname.replace(/\/$/, '') + '/';
@@ -21,11 +21,14 @@ export function createHttpClient({ baseUrl, fetchImpl = globalThis.fetch, timeou
       const headers = { Accept: binary ? 'image/tiff, application/octet-stream' : 'application/json' };
       if (body && !multipart) headers['Content-Type'] = 'application/json';
       if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+      const token = getToken();
+      if (typeof token === 'string' && token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
       const response = await fetchImpl(urlFor(path), { method, body: body ? multipart ? body : JSON.stringify(body) : undefined, headers, credentials, redirect: 'error', signal: controller.signal });
       const requestId = response.headers.get('X-Request-ID');
       if (!response.ok) {
         const detail = await response.json().catch(() => null);
-        throw new ServiceError(detail?.error?.message || `The service returned HTTP ${response.status}.`, { code: detail?.error?.code || 'HTTP_ERROR', requestId: detail?.error?.requestId || requestId, httpStatus: response.status, stage });
+        const authFailure = response.status === 401;
+        throw new ServiceError(authFailure ? 'Authentication failed: enter a valid demo token and retry.' : detail?.error?.message || `The service returned HTTP ${response.status}.`, { code: authFailure ? 'AUTH_REQUIRED' : detail?.error?.code || 'HTTP_ERROR', requestId: detail?.error?.requestId || requestId, httpStatus: response.status, stage });
       }
       if (binary) {
         const blob = await response.blob();
