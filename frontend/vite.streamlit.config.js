@@ -4,14 +4,19 @@ import { resolve } from 'node:path';
 
 /** Dedicated production build for Streamlit; the standalone Vite config is unchanged. */
 export default defineConfig({
-  base: '/app/static/sentinel_dashboard/',
-   define: {
+  // All generated assets are served relative to the installed component asset
+  // root, so they must not depend on Streamlit's app-static route.
+  base: './',
+  define: {
     'process.env.NODE_ENV': JSON.stringify('production'),
   },
   plugins: [react()],
   publicDir: resolve(import.meta.dirname, 'public'),
   build: {
-    outDir: resolve(import.meta.dirname, '../static/sentinel_dashboard'),
+    // Build directly into the package's declared asset_dir. This avoids a
+    // separate copy step and keeps Streamlit Cloud's wheel inputs identical
+    // to the local component assets.
+    outDir: resolve(import.meta.dirname, '../sentinel_2_cloud_removal/frontend'),
     emptyOutDir: true,
     cssCodeSplit: false,
     lib: {

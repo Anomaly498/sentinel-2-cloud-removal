@@ -97,7 +97,7 @@ npm run build:streamlit
 cd ..
 ```
 
-The build generates the dashboard assets under `static/sentinel_dashboard/`. These generated assets are required by the Streamlit host and are included in the repository.
+The build generates the React bundle, CSS, bootstrap, fonts and licenses directly under `sentinel_2_cloud_removal/frontend/`. These package assets are discovered and served by Streamlit Components v2; the standalone Vite build remains separate.
 
 ### 3. Start the FastAPI backend
 

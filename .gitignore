@@ -1,6 +1,9 @@
 # Python bytecode, test caches, and tool caches
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+.pip-tmp/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -73,6 +76,6 @@ data/whus2_cr/
 .agents/
 .claude/
 
-# Keep the generated React bundle required by the Streamlit host
-!static/sentinel_dashboard/
-!static/sentinel_dashboard/**
+# Legacy static-host bundle is no longer used; Vite writes assets into the
+# Streamlit component package instead.
+static/sentinel_dashboard/

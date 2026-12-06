@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from src import streamlit_component
+from streamlit.components.v2.manifest_scanner import scan_component_manifests
 
 
 def test_runtime_config_keeps_only_small_public_fields() -> None:
@@ -30,17 +31,49 @@ def test_runtime_config_rejects_non_json_and_oversized_values() -> None:
         streamlit_component._validate_runtime_config({"checkpoint": "x" * 11_000})
 
 
-def test_component_uses_inline_css_and_streamlit_font_urls(tmp_path, monkeypatch) -> None:
-    assets = tmp_path / "sentinel_dashboard"
-    assets.mkdir()
-    (assets / "dashboard.js").write_text("export function mountDashboard() {}", encoding="utf-8")
-    (assets / "dashboard.css").write_text(".root { font-family: url(/fonts/test.woff2); }", encoding="utf-8")
-    captured = {}
+def test_component_uses_qualified_package_name_and_relative_asset_paths(monkeypatch) -> None:
+    registration = {}
+    mounted = {}
 
-    monkeypatch.setattr(streamlit_component, "DASHBOARD_ASSETS", assets)
-    monkeypatch.setattr(streamlit_component, "component", lambda **kwargs: captured.update(kwargs) or "renderer")
+    def fake_component(**kwargs):
+        registration.update(kwargs)
 
-    assert streamlit_component._build_renderer() == "renderer"
-    assert "\n" in captured["css"]
-    assert "/app/static/sentinel_dashboard/fonts/test.woff2" in captured["css"]
+        def mount(**mount_kwargs):
+            mounted.update(mount_kwargs)
+            return "mounted"
+
+        return mount
+
+    monkeypatch.setattr(streamlit_component, "component", fake_component)
+    result = streamlit_component.render_react_dashboard({"apiAvailable": False})
+
+    assert result == "mounted"
+    assert registration["name"] == "sentinel-2-cloud-removal.sentinel_react_dashboard"
+    assert registration["css"] == "dashboard.css"
+    assert registration["js"] == "component.js"
+    assert mounted["data"] == {"runtime": {"apiBaseUrl": None, "apiAvailable": False, "backendStatus": None, "requiredBandOrder": None, "checkpoint": None}}
+
+
+def test_installed_manifest_is_discovered_and_assets_resolve_from_package() -> None:
+    matches = [
+        (manifest, package_root)
+        for manifest, package_root in scan_component_manifests()
+        if manifest.name == "sentinel-2-cloud-removal"
+        and any(component.name == "sentinel_react_dashboard" for component in manifest.components)
+    ]
+
+    assert len(matches) == 1
+    manifest, package_root = matches[0]
+    component = next(item for item in manifest.components if item.name == "sentinel_react_dashboard")
+    asset_root = component.resolve_asset_root(package_root)
+    assert asset_root == package_root / "frontend"
+    for relative_path in (
+        "component.js",
+        "dashboard.js",
+        "dashboard.css",
+        "favicon.svg",
+        "fonts/font-0.ttf",
+        "licenses/dmsans-OFL.txt",
+    ):
+        assert (asset_root / relative_path).is_file(), relative_path
 
