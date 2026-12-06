@@ -68,3 +68,11 @@ checkpoints/**
 wandb/
 tensorboard/
 *.log
+# Local datasets and development-agent configuration
+data/whus2_cr/
+.agents/
+.claude/
+
+# Keep the generated React bundle required by the Streamlit host
+!static/sentinel_dashboard/
+!static/sentinel_dashboard/**

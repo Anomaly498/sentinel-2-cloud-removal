@@ -14,8 +14,10 @@ from .validation import validate_preprocessing_inputs
 def preprocess_for_inference(config: PreprocessingConfig) -> PreprocessedSample:
     """Validate inputs then invoke the existing DSen2-CR preprocessing pipeline.
 
-    The current pipeline requires a trustworthy cloud mask even though the
-    no-SAR model does not consume it. No mask is synthesized here.
+    A cloud mask and cloud-free reference are optional because neither is
+    consumed by the no-SAR model. If no reference grid is given, validation
+    requires all ordered source bands to already share one exact geospatial
+    grid. No mask or metadata is synthesized here.
     """
     validate_preprocessing_inputs(config)
     return preprocess_sample(config)

@@ -82,11 +82,12 @@ def _validate_spatial_metadata(info: RasterInspection, role: str) -> None:
 def validate_preprocessing_inputs(config: PreprocessingConfig) -> tuple[RasterInspection, ...]:
     """Validate the exact raster inputs accepted by the current preprocessor.
 
-    The current pipeline requires 13 ordered, separate single-band rasters,
-    a reference raster, and an explicit cloud-mask raster. Multiband upload
-    adaptation and mask-free pipeline preprocessing are not implemented.
-    Distinct source grids are allowed because the core geospatial aligner
-    reprojects them to the reference raster.
+    Requires 13 ordered, separate single-band rasters. A reference raster is
+    optional: when absent, all input bands must already have exactly matching
+    CRS, transform, width, and height, and that verified input grid is used.
+    A cloud mask is optional and is never fabricated. If supplied, its grid is
+    geospatially aligned by the core pipeline. Distinct optical source grids
+    are allowed only when a reference grid is supplied.
     """
     if not isinstance(config, PreprocessingConfig):
         raise TypeError("config must be a PreprocessingConfig")
@@ -105,19 +106,29 @@ def validate_preprocessing_inputs(config: PreprocessingConfig) -> tuple[RasterIn
             )
         _validate_spatial_metadata(info, f"band_paths[{index}]")
 
-    reference = inspect_raster_metadata(config.reference_raster)
-    _validate_spatial_metadata(reference, "reference_raster")
-    if config.cloud_mask_path is None:
-        raise ValueError(
-            "cloud_mask_path is required by the current preprocessing pipeline; "
-            "a mask cannot be fabricated"
-        )
-    mask = inspect_raster_metadata(config.cloud_mask_path)
-    if mask.band_count != 1:
-        raise ValueError(f"cloud_mask_path must be a single-band raster; got {mask.band_count} bands")
-    _validate_spatial_metadata(mask, "cloud_mask_path")
+    extras: list[RasterInspection] = []
+    if config.reference_raster is not None:
+        reference = inspect_raster_metadata(config.reference_raster)
+        _validate_spatial_metadata(reference, "reference_raster")
+        extras.append(reference)
+    else:
+        first = bands[0]
+        for index, info in enumerate(bands[1:], start=1):
+            if (info.crs, info.transform, info.width, info.height) != (
+                first.crs, first.transform, first.width, first.height
+            ):
+                raise ValueError(
+                    "without a reference raster, all 13 bands must already share the same "
+                    f"CRS, affine transform, width, and height; band_paths[{index}] differs"
+                )
+    if config.cloud_mask_path is not None:
+        mask = inspect_raster_metadata(config.cloud_mask_path)
+        if mask.band_count != 1:
+            raise ValueError(f"cloud_mask_path must be a single-band raster; got {mask.band_count} bands")
+        _validate_spatial_metadata(mask, "cloud_mask_path")
+        extras.append(mask)
     if config.normalization_profile != "dsen2_cr":
         raise ValueError("application inference requires normalization_profile='dsen2_cr'")
     # The pipeline validates labels, nodata policy, patch settings, raster
     # compatibility, and pixel values when preprocess_sample is called.
-    return bands + (reference, mask)
+    return bands + tuple(extras)

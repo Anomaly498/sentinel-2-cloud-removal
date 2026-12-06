@@ -1,4 +1,4 @@
-"""Single-sample preprocessing orchestration for image bands and cloud masks."""
+"""Single-sample preprocessing orchestration for ordered image bands and optional masks."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ from rasterio.transform import Affine
 from src.data.cloud_mask import align_cloud_mask, convert_cloud_mask, extract_aligned_image_mask_patches
 from src.data.geospatial_aligner import TargetGridMetadata, align_rasters_to_grid
 from src.data.normalization import normalize_image
+from src.data.patch_extractor import extract_patches
 from src.preprocessing.dsen2_cr_input import (
     DSEN2_CR_BAND_ORDER,
     DSEN2_CR_CHANNEL_COUNT,
@@ -25,14 +26,15 @@ ImageNodata = Real | Sequence[Real | None] | None
 
 @dataclass(frozen=True)
 class PreprocessingConfig:
-    """Explicit inputs and processing choices for one image-mask sample.
+    """Explicit inputs and processing choices for one optical image sample.
 
     ``band_paths`` is ordered: its exact order becomes the image channel
     order. This is the current band-input boundary. A future raster adapter
     can supply an equivalent ordered band representation without changing
     normalization, mask pairing, or patch extraction.
 
-    ``cloud_mask_nodata_as`` is deliberately required. Set it to ``None`` to
+    ``cloud_mask_nodata_as`` is deliberately required when a mask is supplied.
+    Set it to ``None`` to
     reject source nodata and uncovered mask pixels, or to 0/1 to explicitly
     classify them as clear/cloudy. Image nodata and uncovered cells remain
     NaN through alignment and are rejected by the pipeline; no replacement
@@ -40,8 +42,8 @@ class PreprocessingConfig:
     """
 
     band_paths: Sequence[str | Path]
-    reference_raster: str | Path
-    cloud_mask_path: str | Path
+    reference_raster: str | Path | None
+    cloud_mask_path: str | Path | None
     data_min: BandBound | None
     data_max: BandBound | None
     patch_height: int
@@ -65,7 +67,7 @@ class PreprocessingMetadata:
 
     target_grid: TargetGridMetadata
     band_paths: tuple[str, ...]
-    cloud_mask_path: str
+    cloud_mask_path: str | None
     image_resampling: str
     data_min: float | tuple[float, ...]
     data_max: float | tuple[float, ...]
@@ -86,10 +88,10 @@ class PreprocessingMetadata:
 
 @dataclass(frozen=True)
 class PreprocessedSample:
-    """Hold synchronized image patches, mask patches, and their metadata."""
+    """Hold image patches, optional synchronized mask patches, and metadata."""
 
     image_patches: np.ndarray
-    mask_patches: np.ndarray
+    mask_patches: np.ndarray | None
     metadata: PreprocessingMetadata
 
 
@@ -192,6 +194,18 @@ def _target_grids_match(image_grid: TargetGridMetadata, mask_grid: TargetGridMet
     )
 
 
+def _same_source_grid(left: Path, right: Path) -> bool:
+    """Return whether two rasters have identical geospatial grids."""
+    import rasterio
+
+    with rasterio.open(left) as a, rasterio.open(right) as b:
+        return (
+            a.crs is not None and a.crs == b.crs
+            and a.transform == b.transform
+            and a.width == b.width and a.height == b.height
+        )
+
+
 def _align_ordered_band_paths(
     band_paths: tuple[Path, ...],
     reference: Path,
@@ -216,13 +230,14 @@ def _align_ordered_band_paths(
 
 
 def preprocess_sample(config: PreprocessingConfig) -> PreprocessedSample:
-    """Align, normalize, and jointly patch one image and its cloud mask.
+    """Align and patch one image plus an optional cloud mask.
 
     Processing order is: validate configuration and file paths; geospatially
-    align ordered single-band image files and the cloud-mask file to the same
-    reference raster; verify the target grids; reject non-finite image values;
-    normalize with caller-supplied bounds; check normalized values again; and
-    extract image/mask patches with identical settings.
+    align ordered single-band image files to a reference raster, or to the
+    first band when all bands already have the exact same verified grid; align
+    an optional cloud-mask file to that grid; reject non-finite image values;
+    normalize; then extract image patches and, when supplied, synchronized
+    mask patches. No reference grid or mask is fabricated.
 
     The default ``generic_minmax`` profile uses the configurable generic
     normalizer. Select ``normalization_profile="dsen2_cr"`` to apply the
@@ -244,13 +259,13 @@ def preprocess_sample(config: PreprocessingConfig) -> PreprocessedSample:
 
     Returns:
         A :class:`PreprocessedSample` containing image patches as a floating
-        NumPy array ``[N, C, patch_height, patch_width]``, mask patches as a
-        ``uint8`` array ``[N, 1, patch_height, patch_width]`` with canonical
-        0/1 labels, and :class:`PreprocessingMetadata` describing the target
-        grid and effective processing configuration.
+        NumPy array ``[N, C, patch_height, patch_width]``, optional mask
+        patches as a ``uint8`` array ``[N, 1, patch_height, patch_width]``
+        with canonical 0/1 labels (or ``None``), and metadata describing the
+        verified target grid and processing configuration.
 
     Raises:
-        FileNotFoundError: If an image band, reference, or mask file is missing.
+        FileNotFoundError: If an image band or supplied reference/mask is missing.
         TypeError: If configuration fields have unsupported types.
         ValueError: If configuration, raster metadata, mask labels, target
             grids, normalization bounds, or finite-value checks fail.
@@ -261,8 +276,21 @@ def preprocess_sample(config: PreprocessingConfig) -> PreprocessedSample:
 
     # Validate every local choice and path before performing raster I/O.
     band_paths = _validate_band_paths(config.band_paths)
-    reference = _require_file(config.reference_raster, "reference_raster")
-    cloud_mask_path = _require_file(config.cloud_mask_path, "cloud_mask_path")
+    reference = (
+        _require_file(config.reference_raster, "reference_raster")
+        if config.reference_raster is not None else band_paths[0]
+    )
+    cloud_mask_path = (
+        _require_file(config.cloud_mask_path, "cloud_mask_path")
+        if config.cloud_mask_path is not None else None
+    )
+    if config.reference_raster is None:
+        for index, path in enumerate(band_paths[1:], start=1):
+            if not _same_source_grid(band_paths[0], path):
+                raise ValueError(
+                    "reference_raster is optional only when all 13 optical inputs already "
+                    f"share an identical CRS, affine transform, width, and height; band_paths[{index}] differs"
+                )
     patch_height, patch_width, stride = _validate_patch_settings(
         config.patch_height, config.patch_width, config.stride
     )
@@ -326,21 +354,22 @@ def preprocess_sample(config: PreprocessingConfig) -> PreprocessedSample:
         resampling=image_resampling,
         src_nodata=config.image_src_nodata,
     )
-    aligned_mask, mask_grid = align_cloud_mask(
-        cloud_mask_path,
-        reference=reference,
-        cloudy_value=config.cloudy_value,
-        clear_value=config.clear_value,
-        nodata_as=mask_nodata_as,
-        src_nodata=config.cloud_mask_src_nodata,
-    )
-
-    if not _target_grids_match(image_grid, mask_grid):
-        raise ValueError("aligned image and cloud mask target-grid metadata do not match")
+    aligned_mask = None
+    if cloud_mask_path is not None:
+        aligned_mask, mask_grid = align_cloud_mask(
+            cloud_mask_path,
+            reference=reference,
+            cloudy_value=config.cloudy_value,
+            clear_value=config.clear_value,
+            nodata_as=mask_nodata_as,
+            src_nodata=config.cloud_mask_src_nodata,
+        )
+        if not _target_grids_match(image_grid, mask_grid):
+            raise ValueError("aligned image and cloud mask target-grid metadata do not match")
     expected_image_shape = (len(band_paths), image_grid.height, image_grid.width)
     if aligned_image.shape != expected_image_shape:
         raise ValueError(f"aligned image shape must be {expected_image_shape}, got {aligned_image.shape}")
-    if aligned_mask.shape != (image_grid.height, image_grid.width):
+    if aligned_mask is not None and aligned_mask.shape != (image_grid.height, image_grid.width):
         raise ValueError(
             "aligned cloud mask dimensions do not match the image target grid: "
             f"expected {(image_grid.height, image_grid.width)}, got {aligned_mask.shape}"
@@ -372,17 +401,21 @@ def preprocess_sample(config: PreprocessingConfig) -> PreprocessedSample:
     if not np.isfinite(normalized_image).all():
         raise ValueError("normalized image contains non-finite values; check image data and normalization bounds")
 
-    image_patches, mask_patches = extract_aligned_image_mask_patches(
-        normalized_image,
-        aligned_mask,
-        patch_height=patch_height,
-        patch_width=patch_width,
-        stride=stride,
-    )
+    if aligned_mask is None:
+        image_patches = extract_patches(normalized_image, patch_height, patch_width, stride)
+        mask_patches = None
+    else:
+        image_patches, mask_patches = extract_aligned_image_mask_patches(
+            normalized_image,
+            aligned_mask,
+            patch_height=patch_height,
+            patch_width=patch_width,
+            stride=stride,
+        )
     metadata = PreprocessingMetadata(
         target_grid=image_grid,
         band_paths=tuple(str(path) for path in band_paths),
-        cloud_mask_path=str(cloud_mask_path),
+        cloud_mask_path=None if cloud_mask_path is None else str(cloud_mask_path),
         image_resampling=image_resampling,
         data_min=(
             0.0 if config.normalization_profile == "dsen2_cr"

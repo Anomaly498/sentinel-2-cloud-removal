@@ -9,6 +9,7 @@ from rasterio.transform import from_origin
 
 from src.app_services import (
     evaluate_reconstruction,
+    evaluate_reconstruction_report,
     export_reconstruction,
     inspect_raster_metadata,
     run_configured_inference,
@@ -147,6 +148,7 @@ def test_evaluation_reports_global_and_optional_cloud_metrics():
     reconstruction[:, :4, :4] = 2
     without_mask = evaluate_reconstruction(reference, reconstruction, data_range=5)
     assert without_mask["global"]["mae"] == pytest.approx(0.5)
+    assert without_mask["global_rmse"] == pytest.approx(1.0)
     assert without_mask["cloud_region_metrics_available"] is False
     assert without_mask["cloudy"] is None
 
@@ -155,14 +157,68 @@ def test_evaluation_reports_global_and_optional_cloud_metrics():
     with_mask = evaluate_reconstruction(reference, reconstruction, data_range=5, cloud_mask=mask)
     assert with_mask["cloud_region_metrics_available"] is True
     assert with_mask["cloudy"]["mae"] == pytest.approx(2.0)
+    assert with_mask["cloudy"]["rmse"] == pytest.approx(2.0)
     assert with_mask["clear"]["mae"] == pytest.approx(0.0)
+    assert with_mask["clear"]["rmse"] == pytest.approx(0.0)
     with pytest.raises(ValueError, match="binary labels"):
         evaluate_reconstruction(reference, reconstruction, data_range=5, cloud_mask=mask * 2)
 
 
-def test_validation_explains_missing_mask(app_sample):
-    """The service refuses to fabricate a missing cloud mask."""
+def test_detailed_evaluation_report_pools_real_per_band_and_cloud_region_records():
+    """Dashboard report rows come from supplied arrays and explicit mask labels."""
+    cloudy = np.zeros((2, 8, 8), dtype=np.float32)
+    reference = np.ones_like(cloudy)
+    reconstructed = np.full_like(cloudy, 2)
+    mask = np.zeros((8, 8), dtype=np.uint8)
+    mask[:, :4] = 1
+    report = evaluate_reconstruction_report(
+        cloudy, reference, reconstructed, data_range=10,
+        band_names=["B01", "B02"], cloud_mask=mask,
+    )
+    assert report["whole_image"]["summary"]["valid_band_pixels"] == 2 * 8 * 8
+    assert report["whole_image"]["summary"]["cloudy_mae"] == pytest.approx(1)
+    assert report["whole_image"]["summary"]["reconstructed_mae"] == pytest.approx(1)
+    assert report["whole_image"]["per_band"][0]["band"] == "B01"
+    assert report["whole_image"]["per_band"][0]["valid_band_pixels"] == 64
+    assert report["cloud_region"]["per_band"][0]["valid_band_pixels"] == 32
+    assert report["cloud_region"]["summary"]["reconstructed_rmse"] == pytest.approx(1)
+    assert evaluate_reconstruction_report(
+        cloudy, reference, reconstructed, data_range=10, band_names=["B01", "B02"]
+    )["cloud_region"]["status"] == "unavailable"
+
+
+def test_inference_without_reference_or_mask_uses_verified_input_grid(app_sample):
+    """Optional reference and mask are absent without synthetic substitutes."""
     config, _, _ = app_sample
-    config_without_mask = PreprocessingConfig(**{**config.__dict__, "cloud_mask_path": None})
-    with pytest.raises(ValueError, match="mask cannot be fabricated"):
-        validate_preprocessing_inputs(config_without_mask)
+    config_without_evaluation_inputs = PreprocessingConfig(
+        **{**config.__dict__, "reference_raster": None, "cloud_mask_path": None}
+    )
+    assert len(validate_preprocessing_inputs(config_without_evaluation_inputs)) == 13
+    sample, result = run_configured_inference(
+        config_without_evaluation_inputs, model=IdentityModel(), batch_size=1
+    )
+    assert sample.mask_patches is None
+    assert sample.metadata.cloud_mask_path is None
+    assert result.mask_patches is None
+    assert result.reconstructed_patches.shape == (1, 13, 8, 8)
+
+
+def test_reference_free_inference_rejects_different_band_grids(app_sample, tmp_path):
+    """No reference means no implicit alignment of incompatible source grids."""
+    config, _, _ = app_sample
+    shifted = _write_raster(
+        tmp_path / "shifted.tif", np.ones((8, 8), dtype=np.uint16)
+    )
+    # Rewrite with a different affine transform while retaining dimensions/CRS.
+    with rasterio.open(shifted, "r+") as dataset:
+        dataset.transform = from_origin(500_010, 4_100_000, 10, 10)
+    no_reference = PreprocessingConfig(
+        **{
+            **config.__dict__,
+            "band_paths": (config.band_paths[0], shifted, *config.band_paths[2:]),
+            "reference_raster": None,
+            "cloud_mask_path": None,
+        }
+    )
+    with pytest.raises(ValueError, match="without a reference raster"):
+        validate_preprocessing_inputs(no_reference)

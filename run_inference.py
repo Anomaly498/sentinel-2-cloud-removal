@@ -1,3 +1,4 @@
+import sys
 import numpy as np
 import torch
 from pathlib import Path
@@ -15,7 +16,10 @@ from src.preprocessing.dsen2_cr_input import (
 # 1. Project paths
 # --------------------------------------------------
 
-sample_dir = Path("data/raw/sen12ms-cr/sample")
+sample_dir = Path(
+    sys.argv[1] if len(sys.argv) > 1
+    else "data/raw/sen12ms-cr/sample"
+)
 checkpoint = Path("checkpoints/model_noSARcarl.hdf5")
 
 # --------------------------------------------------

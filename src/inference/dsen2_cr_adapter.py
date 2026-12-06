@@ -43,14 +43,14 @@ class ReconstructedSample:
 
     ``reconstructed_patches`` is a float32 NumPy array with shape
     ``[N, 13, patch_height, patch_width]`` in the model's normalized output
-    scale. ``mask_patches`` is the original uint8 ``[N, 1, H, W]`` mask array.
+    scale. ``mask_patches`` is an optional uint8 ``[N, 1, H, W]`` mask array.
     ``metadata`` is the original pipeline metadata object, and
     ``patch_positions`` maps output index to row/column in its target grid.
     This object does not write or stitch patches into a georeferenced raster.
     """
 
     reconstructed_patches: np.ndarray
-    mask_patches: np.ndarray
+    mask_patches: np.ndarray | None
     metadata: PreprocessingMetadata
     patch_positions: tuple[PatchPosition, ...]
     band_names: tuple[str, ...]
@@ -144,15 +144,16 @@ def _validate_preprocessed_sample(sample: PreprocessedSample) -> tuple[int, int,
         )
 
     masks = sample.mask_patches
-    if not isinstance(masks, np.ndarray):
-        raise TypeError("sample.mask_patches must be a NumPy array")
-    expected_mask_shape = (count, 1, height, width)
-    if masks.shape != expected_mask_shape:
-        raise ValueError(f"mask_patches must have shape {expected_mask_shape}; got {masks.shape}")
-    if masks.dtype != np.uint8:
-        raise TypeError(f"mask_patches must have dtype uint8; got {masks.dtype}")
-    if not np.isin(masks, (0, 1)).all():
-        raise ValueError("mask_patches must contain only canonical 0/1 values")
+    if masks is not None:
+        if not isinstance(masks, np.ndarray):
+            raise TypeError("sample.mask_patches must be a NumPy array or None")
+        expected_mask_shape = (count, 1, height, width)
+        if masks.shape != expected_mask_shape:
+            raise ValueError(f"mask_patches must have shape {expected_mask_shape}; got {masks.shape}")
+        if masks.dtype != np.uint8:
+            raise TypeError(f"mask_patches must have dtype uint8; got {masks.dtype}")
+        if not np.isin(masks, (0, 1)).all():
+            raise ValueError("mask_patches must contain only canonical 0/1 values")
 
     if len(metadata.band_paths) != 13:
         raise ValueError("metadata.band_paths must contain exactly 13 ordered paths")
