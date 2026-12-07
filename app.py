@@ -13,6 +13,7 @@ import torch
 from rasterio.crs import CRS
 from rasterio.io import MemoryFile
 
+from src.evaluation import compute_reconstruction_metrics
 from src.segmentation import (
     CLASS_NAMES,
     MODEL_ID,
@@ -74,6 +75,18 @@ st.markdown(
       .empty-step { border-top:1px solid #2a3930; padding-top:13px; color:#91a197; font-size:12px; line-height:1.6; }
       .empty-step b { display:block; color:#dce8df; font-size:13px; font-weight:500; margin-bottom:4px; }
       .section-label { margin:23px 0 12px; color:#a6c67a; font-size:11px; font-weight:600; letter-spacing:.13em; text-transform:uppercase; }
+      .eval-header-row { display:flex; align-items:baseline; justify-content:space-between; margin:28px 0 10px; }
+      .eval-title { font-size:clamp(1.6rem, 2.4vw, 2.15rem); font-weight:600; letter-spacing:-.04em; color:#edf4ed; margin:0; }
+      .eval-card { border-radius:16px; padding:18px 20px; min-height:152px; display:flex; flex-direction:column; justify-content:space-between; }
+      .eval-card-accent { background:#b9e769; color:#0c1410; border:1px solid #c9ef84; }
+      .eval-card-dark { background:linear-gradient(145deg,#121d16,#0d1510); color:#edf4ed; border:1px solid #26352e; }
+      .eval-card-psnr { background:radial-gradient(ellipse at 65% 40%, #24382455, #0d1510 75%); color:#edf4ed; border:1px solid #354b35; }
+      .eval-card-head { display:flex; justify-content:space-between; align-items:center; font-size:13px; font-weight:600; }
+      .eval-card-dir { font-size:11px; font-weight:500; opacity:.72; }
+      .eval-card-val { font-size:clamp(1.65rem, 2.5vw, 2.25rem); font-weight:600; letter-spacing:-.04em; margin:16px 0; }
+      .eval-card-foot { font-size:12px; opacity:.75; }
+      .eval-badge-temporal { display:inline-block; padding:4px 10px; border-radius:999px; border:1px solid #594b22; background:#231d0e; color:#f2cf66; font-size:11px; font-weight:500; margin-bottom:10px; }
+      .eval-badge-gt { display:inline-block; padding:4px 10px; border-radius:999px; border:1px solid #2f4d36; background:#102216; color:#9de09d; font-size:11px; font-weight:500; margin-bottom:10px; }
       @media (max-width: 760px) { .empty-steps { grid-template-columns:1fr; } .dashboard-state-wrap { justify-content:flex-start; } }
     </style>
     """,
@@ -384,6 +397,267 @@ def cloud_area_km2(mask: np.ndarray, valid: np.ndarray, profile: dict) -> float 
     return float(np.count_nonzero((mask > 0) & valid) * pixel_area_m2 / 1_000_000)
 
 
+def render_evaluation_dashboard(
+    dsen2_reconstruction: np.ndarray | None,
+    valid: np.ndarray | None,
+    classes: np.ndarray | None,
+    details: dict | None,
+) -> None:
+    """Render the Quality, measured. reconstruction evaluation dashboard."""
+    st.markdown('<div class="section-label">Reconstruction evaluation</div>', unsafe_allow_html=True)
+    header_left, header_right = st.columns([3, 2])
+    with header_left:
+        st.markdown('<h2 class="eval-title">Quality, measured.</h2>', unsafe_allow_html=True)
+    with header_right:
+        eval_reference_file = st.file_uploader(
+            "Add a reference · 13-band GeoTIFF (↗)",
+            type=["tif", "tiff"],
+            key="eval_reference_scene",
+        )
+
+    toggle_col, region_caption_col = st.columns([2, 3])
+    with toggle_col:
+        scope_label = st.radio(
+            "Evaluation scope",
+            ["Whole image", "Cloud region"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="eval_scope_toggle",
+        )
+    scope = "whole_image" if scope_label == "Whole image" else "cloud_region"
+    cards_container = st.container()
+
+    with st.expander("Evaluation settings", expanded=False):
+        unit_choice = st.selectbox(
+            "Reflectance units",
+            ["Reflectance (0–1)", "L1C scaled (0–10,000)", "Raw input units"],
+            key="eval_unit_choice",
+        )
+        unit_mode_map = {
+            "Reflectance (0–1)": "auto_0_1",
+            "L1C scaled (0–10,000)": "native_0_10000",
+            "Raw input units": "raw",
+        }
+        unit_mode = unit_mode_map[unit_choice]
+        is_temporal_ref = st.checkbox(
+            "Reference is from a different date (temporal reference)",
+            value=True,
+            key="eval_is_temporal_ref",
+        )
+        exclude_ref_clouds = st.checkbox(
+            "Exclude cloudy pixels detected in reference scene",
+            value=True,
+            key="eval_exclude_ref_clouds",
+        )
+        mask_source = st.radio(
+            "Cloud-region mask source",
+            ["Expert cloud mask (if uploaded), else predicted mask", "Require expert cloud mask"],
+            key="eval_mask_source",
+        )
+
+    ctrl_status_col, ctrl_mask_col, ctrl_btn_col = st.columns([3, 2, 1.3])
+    with ctrl_mask_col:
+        eval_mask_file = st.file_uploader(
+            "Add mask + (expert cloud mask GeoTIFF)",
+            type=["tif", "tiff"],
+            key="eval_expert_mask_file",
+        )
+
+    validation_error: str | None = None
+    ref_image = None
+    ref_valid = None
+    target_cloud_mask: np.ndarray | None = None
+    mask_status_text = "No validated cloud mask"
+
+    if dsen2_reconstruction is None or details is None or details["bands"] != 13:
+        validation_error = "Upload and reconstruct a 13-band cloudy Sentinel-2 scene first."
+    else:
+        # Determine cloud mask for Cloud region mode
+        if eval_mask_file is not None:
+            try:
+                exp_mask, exp_valid, _, exp_details = read_uploaded_raster(eval_mask_file)
+                if exp_details["bands"] != 1 or not matching_grids(details, exp_details):
+                    validation_error = "Expert cloud mask must be a single-band GeoTIFF matching scene dimensions, CRS, and transform."
+                else:
+                    raw_labels = exp_mask[0]
+                    valid_labels = exp_valid & np.isin(raw_labels, (0, 1, 2, 3))
+                    if not np.any(valid_labels):
+                        validation_error = "Expert cloud mask has no valid labels in {0, 1, 2, 3}."
+                    else:
+                        target_cloud_mask = valid_labels & (raw_labels > 0)
+                        mask_status_text = f"Expert cloud mask · {int(target_cloud_mask.sum()):,} cloud px"
+            except Exception as exc:
+                validation_error = f"Expert cloud mask error: {exc}"
+        elif mask_source == "Require expert cloud mask":
+            mask_status_text = "No validated cloud mask (expert mask required)"
+            if scope == "cloud_region":
+                validation_error = "Upload a validated expert cloud mask for Cloud-region evaluation."
+        else:
+            target_cloud_mask = valid & (classes > 0)
+            mask_status_text = f"Predicted cloud mask · {int(target_cloud_mask.sum()):,} cloud px"
+
+        # Validate reference scene if provided
+        if validation_error is None and eval_reference_file is None:
+            validation_error = "Add a 13-band reference GeoTIFF on the same grid to evaluate."
+        elif validation_error is None and eval_reference_file is not None:
+            try:
+                ref_image, ref_valid, _, ref_details = read_uploaded_raster(eval_reference_file)
+                if ref_details["bands"] != 13 or not matching_grids(details, ref_details):
+                    validation_error = (
+                        "Reference scene must be a 13-band GeoTIFF with identical dimensions, CRS, and affine transform."
+                    )
+                else:
+                    shared_valid = valid & ref_valid
+                    if not np.any(shared_valid):
+                        validation_error = "Reference scene has zero valid-pixel overlap with the target scene."
+            except Exception as exc:
+                validation_error = f"Reference scene error: {exc}"
+
+    with region_caption_col:
+        st.markdown(
+            f'<div style="text-align:right;color:#98a89f;font-size:12px;padding-top:6px;">'
+            f'{"All shared valid pixels" if scope == "whole_image" else mask_status_text}</div>',
+            unsafe_allow_html=True,
+        )
+
+    can_evaluate = validation_error is None and ref_image is not None
+    with ctrl_btn_col:
+        st.write("")
+        evaluate_clicked = st.button(
+            "Evaluate scene ✓",
+            type="primary" if can_evaluate else "secondary",
+            disabled=not can_evaluate,
+            key="eval_scene_button",
+            use_container_width=True,
+        )
+
+    if evaluate_clicked and can_evaluate:
+        try:
+            shared_eval_mask = valid & ref_valid
+            if exclude_ref_clouds:
+                with st.spinner("Checking reference scene for residual clouds…"):
+                    ref_classes, _ = segment_scene(ref_image, ref_valid, 13)
+                shared_eval_mask &= ref_classes == 0
+                if not np.any(shared_eval_mask):
+                    raise ValueError("No clear shared valid pixels remain after excluding reference clouds.")
+
+            results_by_scope = {}
+            results_by_scope["whole_image"] = compute_reconstruction_metrics(
+                dsen2_reconstruction,
+                ref_image,
+                shared_eval_mask,
+                details["descriptions"],
+                scope="whole_image",
+                unit_mode=unit_mode,
+            )
+            if target_cloud_mask is not None and np.any(shared_eval_mask & target_cloud_mask):
+                results_by_scope["cloud_region"] = compute_reconstruction_metrics(
+                    dsen2_reconstruction,
+                    ref_image,
+                    shared_eval_mask,
+                    details["descriptions"],
+                    scope="cloud_region",
+                    cloud_mask=target_cloud_mask,
+                    unit_mode=unit_mode,
+                )
+            st.session_state["eval_results_by_scope"] = results_by_scope
+            st.session_state["eval_meta"] = {
+                "is_temporal": is_temporal_ref,
+                "exclude_ref_clouds": exclude_ref_clouds,
+                "mask_status": mask_status_text,
+            }
+            st.session_state.pop("eval_runtime_error", None)
+        except Exception as exc:
+            st.session_state.pop("eval_results_by_scope", None)
+            st.session_state["eval_runtime_error"] = str(exc)
+
+    eval_runtime_error = st.session_state.get("eval_runtime_error")
+    results_by_scope = st.session_state.get("eval_results_by_scope")
+    active_result = results_by_scope.get(scope) if isinstance(results_by_scope, dict) else None
+    eval_meta = st.session_state.get("eval_meta", {})
+
+    with cards_container:
+        if active_result is not None:
+            if eval_meta.get("is_temporal", is_temporal_ref):
+                st.markdown(
+                    '<span class="eval-badge-temporal">Temporal-reference evaluation (different date) · not ground-truth accuracy</span>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<span class="eval-badge-gt">Same-date reference evaluation</span>',
+                    unsafe_allow_html=True,
+                )
+
+        mae_str = f"{active_result.mae:.4f}" if active_result is not None else "—"
+        rmse_str = f"{active_result.rmse:.4f}" if active_result is not None else "—"
+        if active_result is None:
+            psnr_str = "—"
+        elif np.isinf(active_result.psnr):
+            psnr_str = "∞ dB"
+        else:
+            psnr_str = f"{active_result.psnr:.2f} dB"
+
+        card_cols = st.columns(3, gap="medium")
+        card_cols[0].markdown(
+            f'<div class="eval-card eval-card-accent">'
+            f'<div class="eval-card-head"><span>MAE</span><span class="eval-card-dir">Lower is better ↘</span></div>'
+            f'<div class="eval-card-val">{mae_str}</div>'
+            f'<div class="eval-card-foot">Mean absolute error</div></div>',
+            unsafe_allow_html=True,
+        )
+        card_cols[1].markdown(
+            f'<div class="eval-card eval-card-dark">'
+            f'<div class="eval-card-head"><span>RMSE</span><span class="eval-card-dir">Lower is better ↘</span></div>'
+            f'<div class="eval-card-val">{rmse_str}</div>'
+            f'<div class="eval-card-foot">Root mean squared error</div></div>',
+            unsafe_allow_html=True,
+        )
+        card_cols[2].markdown(
+            f'<div class="eval-card eval-card-psnr">'
+            f'<div class="eval-card-head"><span>PSNR</span><span class="eval-card-dir">Higher is better ↗</span></div>'
+            f'<div class="eval-card-val">{psnr_str}</div>'
+            f'<div class="eval-card-foot">Peak signal-to-noise ratio</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    with ctrl_status_col:
+        if eval_runtime_error:
+            st.error(eval_runtime_error)
+        elif validation_error:
+            st.caption(f"{validation_error} · {mask_status_text}")
+        elif active_result is not None:
+            st.caption(
+                f"Evaluated {active_result.pixel_count:,} valid shared pixels · "
+                f"{active_result.unit_label} · {mask_status_text}"
+            )
+        elif results_by_scope and scope == "cloud_region" and "cloud_region" not in results_by_scope:
+            st.warning("Cloud-region metrics unavailable: no valid shared pixels overlap the target cloud mask.")
+        else:
+            st.caption(f"Ready to evaluate DSen2-CR output · {mask_status_text}")
+
+    expander_summary = (
+        f"{scope_label} · {active_result.unit_label}"
+        if active_result is not None
+        else f"Awaiting results · {scope_label} · {unit_choice}"
+    )
+    with st.expander(f"13-band evaluation — {expander_summary}", expanded=False):
+        if active_result is None:
+            st.info("Click Evaluate scene ✓ with a valid 13-band reconstruction and reference to view per-band MAE, RMSE, and PSNR.")
+        else:
+            band_rows = [
+                {
+                    "Band": item.band,
+                    "MAE": round(item.mae, 6),
+                    "RMSE": round(item.rmse, 6),
+                    "PSNR (dB)": "∞" if np.isinf(item.psnr) else round(item.psnr, 3),
+                    "Valid pixels": item.pixel_count,
+                }
+                for item in active_result.per_band
+            ]
+            st.dataframe(band_rows, use_container_width=True, hide_index=True)
+
+
 SAMPLE_DIR = Path(__file__).resolve().parent / "data" / "samples"
 SAMPLE_IMAGES = {
     "13-band demo · cloudsen12_13band_example.tif": SAMPLE_DIR / "cloudsen12_13band_example.tif",
@@ -442,6 +716,11 @@ st.markdown(
 st.markdown('<div class="dashboard-kicker">SENTINEL-2 · CLOUD RECONSTRUCTION</div>', unsafe_allow_html=True)
 st.title("Satellite cloud removal")
 st.caption("Segment clouds. Inspect the mask. Preview the reconstruction.")
+dsen2_reconstruction = None
+eval_valid = None
+eval_classes = None
+eval_details = None
+
 if source_file is None:
     st.markdown(
         '<div class="empty-state"><div class="empty-icon">🛰️</div><h2>Your workspace is ready</h2>'
@@ -452,9 +731,7 @@ if source_file is None:
         '<div class="empty-step"><b>03 · Inspect results</b>Compare previews, metrics, and export GeoTIFFs.</div></div></div>',
         unsafe_allow_html=True,
     )
-    st.stop()
-
-if source_file is not None:
+else:
     try:
         image, valid, profile, details = read_uploaded_raster(source_file)
         st.caption(
@@ -495,6 +772,9 @@ if source_file is not None:
             st.stop()
 
         valid &= classes != 255
+        eval_valid = valid
+        eval_classes = classes
+        eval_details = details
         binary_mask = ((classes > 0) & valid).astype(np.uint8)
         cloud_removed = None
         reconstructed_pixels = 0
@@ -507,6 +787,7 @@ if source_file is not None:
                 cloud_removed, reconstructed_mask, reflectance_scale = reconstruct_cloud_regions(
                     image, valid, classes, profile
                 )
+            dsen2_reconstruction = cloud_removed.copy()
             reconstructed_pixels = int(reconstructed_mask.sum())
             removal_method = "DSen2-CR mask-guided reconstruction"
             if reflectance_scale != 1:
@@ -638,3 +919,5 @@ if source_file is not None:
         st.caption("Exports preserve the source grid. Binary values: 0 = clear, 1 = cloud or shadow, 255 = nodata.")
     except Exception as error:
         st.error(f"Processing failed: {error}")
+
+render_evaluation_dashboard(dsen2_reconstruction, eval_valid, eval_classes, eval_details)
