@@ -1,26 +1,9 @@
-# Core array and Sentinel-2 raster I/O
 numpy>=1.26
 rasterio>=1.3
-
-# Plotting and progress reporting for later experiments
 matplotlib>=3.8
-tqdm>=4.66
-
-# Model inference integration (install the CPU/CUDA build appropriate for your system)
+streamlit>=1.68
 torch>=2.2
 h5py>=3.8
-
-# Minimal interactive application shell
-streamlit>=1.68
-
-# HTTP API facade for the separately developed React frontend
-fastapi>=0.115
-uvicorn>=0.30
-python-multipart>=0.0.9
-
-# Test runner for future project tests
-pytest>=8.0
-httpx>=0.27
-
-# Install the local Streamlit component manifest and its packaged assets.
--e .
+transformers>=4.46,<5
+Pillow>=10
+cloudsen12_models>=1.0.2

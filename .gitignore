@@ -1,81 +1,9 @@
-# Python bytecode, test caches, and tool caches
 __pycache__/
 *.py[cod]
-*.egg-info/
-build/
-.pip-tmp/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
-
-# Virtual environments
 .venv/
-**/.venv/
 venv/
-env/
-ENV/
-
-# Local secrets and machine-specific configuration
 .env
 .env.*
-!.env.example
-.secrets/
-credentials/
-secrets/
-*.pem
-*.key
-*.p12
-*.pfx
-*.local.*
-config.local.*
-settings.local.*
-
-# Editors and operating systems
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-
-# Dataset content, archives, and generated raster/array artifacts
-data/raw/**
-!data/raw/.gitkeep
-data/processed/**
-!data/processed/.gitkeep
-*.bin
-*.npy
-*.tif
-*.tiff
-*.png
-*.tar
-*.tar.gz
-*.tgz
-*.zip
-*.parquet
-
-# Outputs and model weights/checkpoints
-outputs/**
-!outputs/.gitkeep
-checkpoints/**
+.streamlit/secrets.toml
+checkpoints/*
 !checkpoints/.gitkeep
-*.h5
-*.hdf5
-*.pt
-*.pth
-*.ckpt
-*.onnx
-*.safetensors
-
-# Experiment tracking and logs
-wandb/
-tensorboard/
-*.log
-# Local datasets and development-agent configuration
-data/whus2_cr/
-.agents/
-.claude/
-
-# Legacy static-host bundle is no longer used; Vite writes assets into the
-# Streamlit component package instead.
-static/sentinel_dashboard/
